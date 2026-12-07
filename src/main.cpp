@@ -2290,13 +2290,13 @@ void setup() {
   radio.begin();
   delay(50);
   radio.setDataRate(RF24_250KBPS);
-  radio.setPALLevel(RF24_PA_MIN);
+  radio.setPALevel(RF24_PA_MIN);
   radio.openReadingPipe(1, 0xABCDABCDABCL);
   radio.startListening();
   delay(50);
   
   // Проверяем NRF24
-  bool nrfPresent = radio.isConnected();
+  bool nrfPresent = radio.isChipConnected();
   Serial.print("NRF24 present: "); Serial.println(nrfPresent ? "YES" : "NO");
   
   // Отправляем тестовый пакет чтобы проверить
@@ -2316,7 +2316,7 @@ void setup() {
   delay(100);
   
   // Пробуем SD с разными настройками
-  sdReady = SD.begin(SD_CS, SPI, 4000000, false, 2);
+  sdReady = SD.begin(SD_CS, SPI, 4000000, "/sd", 2);
   if (sdReady) {
     Serial.println("7. SD OK");
     if (!SD.exists("/contacts")) SD.mkdir("/contacts");
