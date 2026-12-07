@@ -21,27 +21,28 @@
 #define JOY_X      34
 #define JOY_Y      35
 
-#define BUZZER_PIN 16
+// Buzzer на GPIO 2 (вместо 16, чтобы освободить для NRF24)
+#define BUZZER_PIN 2
 bool buzzerPassive = true;
 
-int dhtPin = 4;
-int dhtType = DHT22;
-
+// SD Card на GPIO 5 (CS)
 #define SD_CS      5
 #define SD_MOSI    23
 #define SD_MISO    19
 #define SD_SCK     18
 bool sdReady = false;
 
+// NRF24L01 на GPIO 17 (CE) и GPIO 4 (CSN)
+RF24 radio(17, 4); // CE, CSN
+
 U8G2_SSD1306_128X64_NONAME_F_HW_I2C u8g2(U8G2_R0, U8X8_PIN_NONE);
 
-DHT dht(dhtPin, DHT22);
 WebServer server(80);
 Preferences prefs;
 
 // ================= КОНСТАНТЫ =================
-#define JOY_LOW          2400
-#define JOY_HIGH         3300
+#define JOY_LOW          800
+#define JOY_HIGH         3500
 #define JOY_DEBOUNCE_MS  20
 #define SNAKE_SPEED_MS   150
 #define FLAPPY_FRAME_MS  50
@@ -102,8 +103,6 @@ int wifiSpamInterval = 100;
 bool wifiSpamRunning = false;
 unsigned long wifiSpamLast = 0;
 unsigned long wifiScanLast = 0;
-
-RF24 radio(5, 17); // CE, CSN
 
 // ================= NRF24L01 =================
 struct Packet {
@@ -245,7 +244,6 @@ void beepClick();
 void beepOk();
 void beepErr();
 void playMelody(Note* m, int count);
-int detectDhtPin();
 void enterMenu();
 void handleInput(int dir, int press, int dialPress);
 void scanSdPhotos();
@@ -277,6 +275,12 @@ void readNrfPacket();
 void saveChatToSd();
 void loadChatFromSd();
 void jamDevices();
+void handleChatSend();
+void handleChatList();
+void handleChatHistory();
+void handleDeviceId();
+void handleChatPage();
+void handleChatClear();
 
 // ================= ОЧЕРЕДЬ СОБЫТИЙ =================
 struct PendingEvent {
@@ -442,21 +446,6 @@ void beepErr()   { buzz(300, 150); }
 void playMelody(Note* m, int count) {
   if (!soundEnabled) return;
   for (int i = 0; i < count; i++) { buzz(m[i].freq, m[i].dur); delay(20); }
-}
-
-int detectDhtPin() {
-  const int pins[] = {4,15,16,17,18,19,21,22,23,2,5,12,13,14,25,26,27,32,33};
-  for (int p : pins) {
-    if (p == BUZZER_PIN || p == BTN_CALL || p == BTN_CANCEL || p == BTN_DIAL ||
-        p == JOY_X || p == JOY_Y || p == SD_CS) continue;
-    DHT t22(p, DHT22); t22.begin(); delay(50);
-    float t = t22.readTemperature();
-    if (!isnan(t) && t > -50 && t < 80) { dhtType = DHT22; return p; }
-    DHT t11(p, DHT11); t11.begin(); delay(50);
-    float tt = t11.readTemperature();
-    if (!isnan(tt) && tt > -50 && tt < 80) { dhtType = DHT11; return p; }
-  }
-  return 4;
 }
 
 // ================= HOME =================
@@ -1315,6 +1304,7 @@ void readNrfPacket() {
     cs += (lastPacket.deviceId >> 24) & 0xFF;
     if (cs == lastPacket.checksum && lastPacket.deviceId != myDeviceId) {
       if (lastPacket.type == 0) {
+        // Чат
         int idx = chatCount % 100;
         memcpy(chatHistory[idx], lastPacket.text, 64);
         String dev = String(lastPacket.deviceId, HEX);
@@ -1322,6 +1312,33 @@ void readNrfPacket() {
         chatDevices[idx] = dev;
         if (chatCount < 100) chatCount++;
         if (chatDeviceCount == 0 || chatDevices[0] != dev) chatDeviceCount++;
+      }
+      else if (lastPacket.type == 1 && sdReady) {
+        // Фото — сохраняем на SD
+        String fname = String(lastPacket.filename);
+        if (fname.length() > 0) {
+          String path = "/photo/" + fname;
+          File f = SD.open(path.c_str(), FILE_WRITE);
+          if (f) {
+            // Текст содержит бинарные данные фото
+            f.write((const uint8_t*)lastPacket.text, 64);
+            f.close();
+            Serial.print("Photo saved: "); Serial.println(path);
+          }
+        }
+      }
+      else if (lastPacket.type == 2 && sdReady) {
+        // Мелодия — сохраняем на SD
+        String fname = String(lastPacket.filename);
+        if (fname.length() > 0) {
+          String path = "/music/" + fname;
+          File f = SD.open(path.c_str(), FILE_WRITE);
+          if (f) {
+            f.write((const uint8_t*)lastPacket.text, 64);
+            f.close();
+            Serial.print("Melody saved: "); Serial.println(path);
+          }
+        }
       }
     }
   }
@@ -1460,13 +1477,6 @@ void handleBuzzer() {
 }
 
 void handleReboot() { server.send(200, "text/plain", "Rebooting"); delay(200); ESP.restart(); }
-
-void handleDht() {
-  float t = dht.readTemperature(), h = dht.readHumidity();
-  String resp = "pin=" + String(dhtPin) + "&type=" + (dhtType==DHT11?"DHT11":"DHT22")
-              + "&t=" + (isnan(t)?"NaN":String(t,1)) + "&h=" + (isnan(h)?"NaN":String(h,0));
-  server.send(200, "text/plain", resp);
-}
 
 void handleCheckEvents() {
   String ev = peekEvent();
@@ -2003,39 +2013,349 @@ void handleDelete() {
   } else server.send(500, "text/plain", "Delete failed");
 }
 
+void handleChatSend() {
+  String msg = server.arg("msg");
+  if (msg.length() > 0) {
+    myPacket.deviceId = myDeviceId;
+    myPacket.type = 0;
+    memset(myPacket.text, 0, 64);
+    strncpy(myPacket.text, msg.c_str(), 63);
+    sendNrfPacket();
+    int idx = chatCount % 100;
+    memcpy(chatHistory[idx], msg.c_str(), 63);
+    chatDevices[idx] = String(myDeviceId, HEX).substring(24);
+    if (chatCount < 100) chatCount++;
+    saveChatToSd();
+  }
+  server.send(200, "text/plain", "OK");
+}
+
+void handleChatList() {
+  String json = "[";
+  for (int i = 0; i < chatCount; i++) {
+    if (i > 0) json += ",";
+    json += "{\"dev\":\"" + chatDevices[i] + "\",\"msg\":\"";
+    String msg = String((char*)chatHistory[i]);
+    msg.replace("\"", "\\\"");
+    json += msg + "\"}";
+  }
+  json += "]";
+  server.send(200, "application/json", json);
+}
+
+void handleChatClear() {
+  chatCount = 0;
+  chatDeviceCount = 0;
+  server.send(200, "text/plain", "OK");
+}
+
 void handleFrame() {
   server.send(200, "text/plain", "OK");
+}
+
+// ================= WEB CHAT INTERFACE =================
+void handleChatHistory() {
+  String json = "{\"device\":\"" + String(myDeviceId, HEX) + "\",\"messages\":[";
+  for (int i = 0; i < chatCount; i++) {
+    if (i > 0) json += ",";
+    json += "{\"dev\":\"" + chatDevices[i] + "\",\"msg\":\"";
+    String msg = String((char*)chatHistory[i]);
+    msg.replace("\"", "\\\"");
+    msg.replace("\n", "\\n");
+    msg.replace("\r", "");
+    json += msg + "\"}";
+  }
+  json += "]}";
+  server.send(200, "application/json; charset=utf-8", json);
+}
+
+void handleDeviceId() {
+  String json = "{\"id\":\"" + String(myDeviceId, HEX) + "\"}";
+  server.send(200, "application/json; charset=utf-8", json);
+}
+
+void handleChatPage() {
+  String html = R"RAW(
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ESP Badge Chat</title>
+<style>
+* { margin:0; padding:0; box-sizing:border-box; }
+body { font-family:'Segoe UI',sans-serif; background:#0a0a1a; color:#e0e0e0; min-height:100vh; display:flex; flex-direction:column; }
+.header { background:linear-gradient(135deg,#1a1a3e,#2d2d6e); padding:15px; text-align:center; border-bottom:2px solid #4a4aff; }
+.header h1 { font-size:20px; color:#8888ff; }
+.header .device-id { font-size:11px; color:#666; margin-top:4px; }
+.chat-container { flex:1; overflow-y:auto; padding:10px; }
+.message { margin:8px 0; padding:10px 14px; border-radius:12px; max-width:85%; word-wrap:break-word; animation:fadeIn 0.3s; }
+@keyframes fadeIn { from{opacity:0;transform:translateY(10px)} to{opacity:1;transform:translateY(0)} }
+.msg-incoming { background:#1a1a3e; border-left:3px solid #4a4aff; margin-right:auto; }
+.msg-outgoing { background:#1a2e1a; border-right:3px solid #4aff4a; margin-left:auto; text-align:right; }
+.msg-dev { font-size:10px; color:#888; margin-bottom:3px; }
+.msg-text { font-size:14px; line-height:1.4; }
+.msg-time { font-size:9px; color:#555; margin-top:3px; }
+.input-area { background:#111122; padding:10px; border-top:1px solid #333; }
+.input-row { display:flex; gap:8px; }
+#msgInput { flex:1; padding:10px 14px; border:1px solid #333; border-radius:20px; background:#1a1a2e; color:#e0e0e0; font-size:14px; outline:none; }
+#msgInput:focus { border-color:#4a4aff; }
+#sendBtn { padding:10px 20px; border:none; border-radius:20px; background:linear-gradient(135deg,#4a4aff,#6a6aff); color:#fff; font-size:14px; font-weight:bold; cursor:pointer; }
+#sendBtn:active { transform:scale(0.95); }
+.status-bar { background:#0a0a1a; padding:6px 10px; font-size:11px; color:#666; text-align:center; border-top:1px solid #222; }
+.status-dot { display:inline-block; width:8px; height:8px; border-radius:50%; margin-right:5px; }
+.status-dot.online { background:#4aff4a; }
+.status-dot.offline { background:#ff4a4a; }
+.clear-btn { background:none; border:1px solid #ff4444; color:#ff4444; padding:4px 10px; border-radius:12px; cursor:pointer; font-size:10px; margin-top:5px; }
+.clear-btn:hover { background:#ff4444; color:#fff; }
+</style>
+</head>
+<body>
+<div class="header">
+  <h1>📡 ESP Badge Chat</h1>
+  <div class="device-id" id="deviceId">Загрузка ID...</div>
+  <button class="clear-btn" onclick="clearChat()">Очистить чат</button>
+</div>
+<div class="chat-container" id="chatContainer"></div>
+<div class="input-area">
+  <div class="input-row">
+    <input type="text" id="msgInput" placeholder="Введите сообщение..." maxlength="60" onkeypress="if(event.key==='Enter')sendMessage()">
+    <button id="sendBtn" onclick="sendMessage()">➤</button>
+  </div>
+</div>
+<div class="status-bar">
+  <span class="status-dot offline" id="statusDot"></span>
+  <span id="statusText">Подключение...</span>
+</div>
+
+<script>
+let myDeviceId = "";
+let lastMsgCount = 0;
+let lastMsgHash = "";
+
+function generateHash(msgs) {
+  let h = "";
+  for (let i = msgs.length - Math.min(msgs.length, 20); i < msgs.length; i++) {
+    h += msgs[i].dev + msgs[i].msg;
+  }
+  // Простой хеш
+  for (let i = 0; i < h.length; i++) {
+    let c = h.charCodeAt(i);
+    lastMsgHash = ((lastMsgHash.charCodeAt(0)||0) * 31 + c).toString(16);
+  }
+}
+
+async function loadDeviceId() {
+  try {
+    const r = await fetch("/device_id");
+    const d = await r.json();
+    myDeviceId = d.id;
+    document.getElementById("deviceId").textContent = "ID: " + myDeviceId;
+  } catch(e) {
+    console.error("device_id error:", e);
+  }
+}
+
+async function loadChat() {
+  try {
+    const r = await fetch("/chat_history");
+    const data = await r.json();
+    const msgs = data.messages;
+    
+    // Проверяем что сообщения реально изменились
+    if (msgs.length === lastMsgCount && lastMsgCount > 0) return;
+    lastMsgCount = msgs.length;
+    
+    const container = document.getElementById("chatContainer");
+    
+    // Добавляем только новые сообщения
+    const existingCount = container.querySelectorAll(".message").length;
+    const startIdx = Math.max(0, existingCount - msgs.length);
+    
+    for (let i = startIdx; i < msgs.length; i++) {
+      const m = msgs[i];
+      const div = document.createElement("div");
+      div.className = "message " + (m.dev === myDeviceId ? "msg-outgoing" : "msg-incoming");
+      
+      const now = new Date();
+      const time = now.getHours().toString().padStart(2,'0') + ":" + now.getMinutes().toString().padStart(2,'0');
+      
+      div.innerHTML = '<div class="msg-dev">' + escapeHtml(m.dev) + '</div>' +
+                      '<div class="msg-text">' + escapeHtml(m.msg) + '</div>' +
+                      '<div class="msg-time">' + time + '</div>';
+      container.appendChild(div);
+    }
+    
+    // Прокрутка вниз
+    container.scrollTop = container.scrollHeight;
+    updateStatus(true);
+  } catch(e) {
+    console.error("chat error:", e);
+    updateStatus(false);
+  }
+}
+
+function escapeHtml(s) {
+  const d = document.createElement('div');
+  d.textContent = s;
+  return d.innerHTML;
+}
+
+function updateStatus(online) {
+  document.getElementById("statusDot").className = "status-dot " + (online ? "online" : "offline");
+  document.getElementById("statusText").textContent = online ? "Онлайн" : "Оффлайн";
+}
+
+async function sendMessage() {
+  const input = document.getElementById("msgInput");
+  const text = input.value.trim();
+  if (!text) return;
+  
+  try {
+    const body = "msg=" + encodeURIComponent(text);
+    const r = await fetch("/chat_send", {
+      method: "POST",
+      headers: {"Content-Type": "application/x-www-form-urlencoded"},
+      body: body
+    });
+    if (r.ok) {
+      input.value = "";
+      // Сразу показываем сообщение
+      const container = document.getElementById("chatContainer");
+      const div = document.createElement("div");
+      div.className = "message msg-outgoing";
+      const now = new Date();
+      const time = now.getHours().toString().padStart(2,'0') + ":" + now.getMinutes().toString().padStart(2,'0');
+      div.innerHTML = '<div class="msg-dev">' + escapeHtml(myDeviceId) + '</div>' +
+                      '<div class="msg-text">' + escapeHtml(text) + '</div>' +
+                      '<div class="msg-time">' + time + '</div>';
+      container.appendChild(div);
+      container.scrollTop = container.scrollHeight;
+      lastMsgCount++;
+      updateStatus(true);
+    }
+  } catch(e) {
+    console.error("send error:", e);
+  }
+}
+
+function clearChat() {
+  if (!confirm("Очистить всю историю чата?")) return;
+  const container = document.getElementById("chatContainer");
+  container.innerHTML = "";
+  lastMsgCount = 0;
+  // Очищаем на ESP
+  fetch("/chat_clear", { method: "POST" });
+}
+
+// Автообновление каждые 2 секунды
+setInterval(loadChat, 2000);
+
+// Загрузка при старте
+loadDeviceId();
+loadChat();
+</script>
+</body>
+</html>
+)RAW";
+  server.send(200, "text/html; charset=utf-8", html);
 }
 
 // ================= SETUP =================
 void setup() {
   Serial.begin(115200);
+  Serial.println("=== MyBadge Start ===");
+  delay(500); // даём Serial успеть инициализироваться
+  
+  // Кнопки
   pinMode(BTN_CALL, INPUT_PULLUP); pinMode(BTN_CANCEL, INPUT_PULLUP); pinMode(BTN_DIAL, INPUT_PULLUP);
   pinMode(BUZZER_PIN, OUTPUT); digitalWrite(BUZZER_PIN, LOW);
   analogSetAttenuation(ADC_11db); analogReadResolution(12);
+  Serial.println("1. Pins OK");
 
+  // Preferences
   prefs.begin("badge", false);
   buzzerPassive = prefs.getBool("bpass", true);
   soundEnabled = prefs.getBool("sound", true);
   clickEnabled = prefs.getBool("clicks", true);
   screenBrightness = prefs.getInt("bright", 255);
+  Serial.println("2. Preferences OK");
 
+  // Event queue
   initEventQueue();
+  Serial.println("3. EventQueue OK");
 
-  dhtPin = detectDhtPin();
-  dht = DHT(dhtPin, dhtType);
-  dht.begin();
+  // NRF24L01 — инициализируем ДО SD, чтобы SPI не конфликтовал
+  Serial.println("4. NRF24 init...");
+  radio.begin();
+  delay(50);
+  radio.setDataRate(RF24_250KBPS);
+  radio.setPALLevel(RF24_PA_MIN);
+  radio.openReadingPipe(1, 0xABCDABCDABCL);
+  radio.startListening();
+  delay(50);
+  
+  // Проверяем NRF24
+  bool nrfPresent = radio.isConnected();
+  Serial.print("NRF24 present: "); Serial.println(nrfPresent ? "YES" : "NO");
+  
+  // Отправляем тестовый пакет чтобы проверить
+  myPacket.deviceId = myDeviceId;
+  myPacket.type = 3;
+  memset(myPacket.text, 0, 64);
+  strncpy(myPacket.text, "BOOT", 5);
+  radio.stopListening();
+  sendNrfPacket();
+  delay(10);
+  radio.startListening();
+  Serial.println("5. NRF24 OK");
 
+  // SD Card — инициализируем после NRF24
+  Serial.println("6. SD init...");
   SPI.begin(SD_SCK, SD_MISO, SD_MOSI, SD_CS);
-  if (SD.begin(SD_CS, SPI, 1000000)) {
-    sdReady = true;
-    Serial.println("SD OK");
+  delay(100);
+  
+  // Пробуем SD с разными настройками
+  sdReady = SD.begin(SD_CS, SPI, 4000000, false, 2);
+  if (sdReady) {
+    Serial.println("7. SD OK");
     if (!SD.exists("/contacts")) SD.mkdir("/contacts");
     if (!SD.exists("/chats")) SD.mkdir("/chats");
-  } else Serial.println("SD FAIL");
+    if (!SD.exists("/photo")) SD.mkdir("/photo");
+    if (!SD.exists("/music")) SD.mkdir("/music");
+    if (!SD.exists("/spurs")) SD.mkdir("/spurs");
+    
+    // Проверяем содержимое
+    File root = SD.open("/");
+    Serial.print("SD root files: ");
+    while (File f = root.openNextFile()) {
+      Serial.print("  /"); Serial.print(f.name());
+      Serial.print(" ("); Serial.print(f.size()); Serial.print(" bytes)");
+      if (f.isDirectory()) Serial.print(" [DIR]");
+      Serial.println();
+      f.close();
+    }
+    root.close();
+  } else {
+    Serial.println("7. SD FAIL — пробуем с другим CS...");
+    // Пробуем с другим подходом
+    SPI.end();
+    delay(100);
+    SPI.begin(SD_SCK, SD_MISO, SD_MOSI, SD_CS);
+    delay(100);
+    sdReady = SD.begin(SD_CS);
+    if (sdReady) Serial.println("7. SD OK (retry)");
+    else Serial.println("7. SD FAIL (retry)");
+  }
 
-  loadChatFromSd();
+  // Загружаем чат с SD
+  if (sdReady) {
+    loadChatFromSd();
+    Serial.print("8. Chat loaded: "); Serial.print(chatCount); Serial.println(" messages");
+  }
 
+  // OLED
+  Serial.println("9. OLED init...");
   u8g2.begin();
   u8g2.setContrast(screenBrightness);
   u8g2.clearBuffer();
@@ -2043,22 +2363,21 @@ void setup() {
   u8g2.setFont(u8g2_font_unifont_t_cyrillic);
   u8g2.drawStr(20, 30, "MyBadge");
   u8g2.sendBuffer();
-  playMelody(melodyOk, 2); delay(800);
+  Serial.println("10. OLED OK");
 
-  // NRF24L01
-  radio.begin();
-  radio.setDataRate(RF24_250KBPS);
-  radio.openReadingPipe(1, 0xABCDABCDABCL);
-  radio.startListening();
-
+  // WiFi
+  Serial.println("11. WiFi init...");
+  WiFi.disconnect(true);
+  delay(200);
   WiFi.softAP("MyBadge_WiFi", "12345678");
+  delay(100);
   Serial.print("IP: "); Serial.println(WiFi.softAPIP());
 
+  // Веб-роуты
   server.on("/text", handleText);
   server.on("/time", handleTime);
   server.on("/buzzer", handleBuzzer);
   server.on("/reboot", handleReboot);
-  server.on("/dht", handleDht);
   server.on("/melody", handleMelody);
   server.on("/check_events", handleCheckEvents);
   server.on("/ack_event", handleAckEvent);
@@ -2070,9 +2389,22 @@ void setup() {
   server.on("/", handleFileManager);
   server.on("/rename", HTTP_POST, handleRename);
   server.on("/delete", HTTP_POST, handleDelete);
+  
+  server.on("/chat_send", HTTP_POST, handleChatSend);
+  server.on("/chat_list", HTTP_GET, handleChatList);
+  server.on("/chat_history", HTTP_GET, handleChatHistory);
+  server.on("/device_id", HTTP_GET, handleDeviceId);
+  server.on("/chat", HTTP_GET, handleChatPage);
+  server.on("/chat_clear", HTTP_POST, handleChatClear);
+  
   server.begin();
+  Serial.println("12. WebServer OK");
 
   drawHome();
+  Serial.println("=== SETUP COMPLETE - Ready! ===");
+  Serial.print("SD: "); Serial.println(sdReady ? "OK" : "FAIL");
+  Serial.print("NRF24: "); Serial.println(nrfPresent ? "OK" : "FAIL");
+  Serial.print("Chat msgs: "); Serial.println(chatCount);
 }
 
 // ================= LOOP =================
